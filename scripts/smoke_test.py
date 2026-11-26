@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
@@ -87,12 +88,52 @@ class Harness:
                        f"wait_reason={actual.get('wait_reason')} "
                        f"pid={actual.get('pid')} note={actual.get('note')}")
 
+    def wait_cleanup(self, job_id: str, state: str,
+                     timeout: float = 20.0) -> dict:
+        def pred():
+            cu = self.job(job_id).get("cleanup") or {}
+            return cu if cu.get("state") == state else None
+        return wait_for(pred, f"cleanup {job_id} -> {state}", timeout)
+
+
+def process_exited(pid: int | None) -> bool:
+    """ESRCH 或僵尸/死亡态都算主体已退出（僵尸的 flock 已释放）。"""
+    if not pid:
+        return True
+    try:
+        text = open(f"/proc/{pid}/stat", encoding="utf-8").read()
+    except FileNotFoundError:
+        return True
+    rest = text[text.rfind(")") + 2:].split()
+    return bool(rest) and rest[0] in ("Z", "X", "x")
+
+
+def nb_probe_lock() -> bool:
+    """第三方非阻塞试探当前锁文件：返回 True 表示能拿到锁（锁空闲）。"""
+    data_dir = os.environ["BM_DATA_DIR"]
+    fd = os.open(os.path.join(data_dir, "locks", "backup.lock"), os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
 
 def start_server() -> tuple[subprocess.Popen, str, str]:
     data = tempfile.mkdtemp(prefix="bm-smoke-")
+    # 让 Harness.job 的直读状态文件与 nb_probe_lock 都指向本次服务的数据目录
+    os.environ["BM_DATA_DIR"] = data
     env = dict(os.environ, BM_DATA_DIR=data, BM_DEFAULT_DURATION="8",
                BM_SCHEDULE_INTERVAL="0", PORT="8091", PYTHONUNBUFFERED="1",
-               BM_TICK_INTERVAL="0.1", BM_LOCK_RETRY_INTERVAL="0.1")
+               BM_TICK_INTERVAL="0.1", BM_LOCK_RETRY_INTERVAL="0.1",
+               BM_CLEANUP_TERM_GRACE="2", BM_CLEANUP_KILL_TIMEOUT="5")
     venv_py = str(ROOT / ".venv" / "bin" / "python")
     py = venv_py if os.path.exists(venv_py) else sys.executable
     log = open(os.path.join(data, "server.log"), "w", encoding="utf-8")
@@ -310,6 +351,75 @@ def test_maintenance(h: Harness) -> None:
     print("场景 B：PASS")
 
 
+def test_orphan_cleanup(h: Harness) -> None:
+    print("\n=== 场景 D：残留锁样例 + 按任务清理（主进程守卫 / TERM→KILL / 接手后幂等） ===")
+
+    # D0 主进程还在运行时，清理必须被拒绝（用普通 running 备份提供稳定窗口）
+    g = h.post("/api/backup", duration=6)["job_id"]
+    h.wait_job(g, "running", timeout=10)
+    r = h.post(f"/api/jobs/{g}/cleanup")
+    must(r.get("ok") is False and r.get("code") == "MAIN_ALIVE",
+         f"主进程存活时必须返回 MAIN_ALIVE 拒绝，实际：{r}")
+    must("主进程" in r.get("reason", ""), "拒绝原因应说明主进程仍在运行")
+    print(f"[1] 主进程存活，清理被拒绝：{r['reason']}")
+    h.wait_job(g, "done", timeout=15)
+
+    # D1 发起“主进程退出 + 忽略 SIGTERM 的压缩子进程持锁”样例
+    oid = h.post("/api/sample/orphan-lock", hold=120)["job_id"]
+    h.wait_job(oid, "orphaned", timeout=10)
+    o = h.job(oid)
+    hpid, ino = o.get("holder_pid"), o.get("locked_ino")
+    must(bool(hpid) and not process_exited(hpid), "登记的持锁子进程必须存活")
+    must(ino == h.snap()["lock"]["inode"], "样例子进程应锁当前锁文件 inode")
+    # 子进程自己加锁：/proc/locks 的 pid 列必须就是登记的 holder_pid
+    def holder_row():
+        return next((r for r in h.snap()["proc_locks"]
+                     if r["pid"] == hpid and r["inode"] == ino), None)
+    wait_for(holder_row, "/proc/locks 中按 holder_pid 标注该子进程持锁", timeout=5)
+    must(nb_probe_lock() is False, "清理前第三方试探取锁必须失败（锁被真实持有）")
+    print(f"[2] {oid} 主进程已退出，压缩子进程 pid={hpid} 仍持锁 inode={ino}，"
+          "/proc/locks 可按该 PID 归属，第三方取锁被挡住")
+
+    # D2 发起清理：先回 cleaning 并落盘“清理中”，随后 TERM 无效升级 KILL
+    r = h.post(f"/api/jobs/{oid}/cleanup")
+    must(r.get("ok") and r.get("cleanup_state") == "cleaning",
+         f"清理请求应立即返回 cleaning，实际：{r}")
+    time.sleep(0.4)
+    must(h.job(oid)["cleanup"]["state"] == "cleaning", "任务文件应先落盘清理中")
+    cu = h.wait_cleanup(oid, "completed", timeout=20)
+    must("SIGKILL" in (cu.get("signals") or []),
+         f"样例子进程忽略 SIGTERM，必须升级 SIGKILL，实际 signals={cu.get('signals')}")
+    must(process_exited(hpid), "完成时原持锁子进程必须已退出")
+    must(nb_probe_lock() is True, "完成后同一锁文件必须可被非阻塞获取（锁已腾出）")
+    print(f"[3] 清理经历 {cu.get('signals')} 后完成，pid={hpid} 已退出，锁已腾出")
+
+    # D3 另一笔备份接手同一把锁
+    j2 = h.post("/api/backup", duration=12)["job_id"]
+    h.wait_job(j2, "running", timeout=10)
+    p2 = h.job(j2)["pid"]
+    must(h.job(j2)["locked_ino"] == ino, "接手备份必须锁同一 inode")
+    must(nb_probe_lock() is False, "接手后锁应再次被持有")
+    print(f"[4] 新备份 {j2}(pid={p2}) 已接手同一把锁 inode={ino}")
+
+    # D4 对原任务重复清理：必须幂等返回已完成，且绝不碰新持有者
+    r = h.post(f"/api/jobs/{oid}/cleanup")
+    must(r.get("ok") and r.get("cleanup_state") == "completed"
+         and r.get("idempotent") is True,
+         f"接手后重复清理原任务应幂等返回 completed，实际：{r}")
+    time.sleep(1.5)
+    j2_after = h.job(j2)
+    must(j2_after["state"] == "running" and j2_after["pid"] == p2,
+         f"新持有者必须照常运行且 PID 不变，实际 state={j2_after['state']} "
+         f"pid={j2_after['pid']}（原 {p2}）")
+    must(nb_probe_lock() is False, "重复清理后新持有者的锁不能受影响")
+    must(h.job(oid)["cleanup"].get("target_pid") == hpid,
+         "原任务清理记录的目标 PID 必须始终是最初的遗留子进程，不能变成新持有者")
+    print("[5] 接手后重复清理原任务仍返回已完成（幂等），新持有者 PID/锁均不受影响")
+
+    h.wait_job(j2, "done", timeout=20)
+    print("场景 D：PASS")
+
+
 def main() -> int:
     if len(sys.argv) > 1:
         proc, data = None, ""
@@ -321,6 +431,7 @@ def main() -> int:
         test_page_render(h)
         test_dual_locks(h)
         test_maintenance(h)
+        test_orphan_cleanup(h)
     except Fail as exc:
         print(f"\n❌ 测试失败：{exc}", file=sys.stderr)
         return 1

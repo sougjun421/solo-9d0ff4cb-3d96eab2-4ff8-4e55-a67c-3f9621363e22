@@ -12,6 +12,11 @@ services:
       BM_SCHEDULE_INTERVAL: "0"
       # 同时在途（排队/持锁）任务上限
       BM_MAX_INFLIGHT: "6"
+      # 残留锁清理：SIGTERM 后等待宽限秒数，仍在则升级 SIGKILL
+      BM_CLEANUP_TERM_GRACE: "3"
+      BM_CLEANUP_KILL_TIMEOUT: "5"
+      # 残留样例压缩子进程最长持锁/存活秒数（无人清理时的安全上限）
+      BM_ORPHAN_HOLD: "120"
       PORT: "8080"
     volumes:
       - backup_data:/data
